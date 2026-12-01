@@ -71,6 +71,59 @@ every generated directory and migrates its state with
   --script import.sh
 ```
 
+Short on patience? `./terraformer wizard --quick google` fills in all
+of that provider's services and the local backend, and only asks about
+answers that have no default (a google project, an azure resource
+group). Supply every answer as flags and the prompts are skipped
+entirely. The wizard also remembers your last choices in
+`~/.terraformer/wizard.json` and offers them as the prompt defaults on
+the next run (pass `--no-save` to leave that file untouched).
+
+## Use Terraformer with an LLM (MCP)
+
+`terraformer mcp` runs Terraformer as a Model Context Protocol server
+on stdio, so an MCP client (an LLM) can drive imports with the same
+validation the wizard applies:
+
+```bash
+./terraformer mcp   # speaks JSON-RPC on stdin/stdout; logs go to stderr
+```
+
+Tools it serves:
+
+* `version`: the Terraformer version string.
+* `list_providers`: the providers this binary can import from.
+* `list_services`: one provider's importable services (the same list
+  the wizard shows).
+* `plan_import`: validate a request and return the exact
+  `terraformer import ...` command line that would run. Executes
+  nothing.
+* `run_import`: run an import through Terraformer's own import
+  machinery and return the discovered / imported / failed counts.
+
+`run_import` is safe by default: `dry_run` defaults to `true` (a
+preview that writes nothing), and a real import additionally requires
+`confirm: true` and an `output_dir`. A real import writes only inside
+that directory, and it never migrates state to a remote backend on its
+own; use `plan_import`'s backend script lines for that step.
+
+Client configuration for an MCP client:
+
+```json
+{
+  "mcpServers": {
+    "terraformer": {
+      "command": "terraformer",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Credentials stay where they belong: in the environment of the
+`terraformer` process (for example `GOOGLE_APPLICATION_CREDENTIALS`
+or `VAULT_TOKEN`), never in tool arguments.
+
 ## What's new in the revival
 
 * **Modern provider support** — the provider layer now shells out to a real
