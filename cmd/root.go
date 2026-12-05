@@ -28,6 +28,7 @@ func NewCmdRoot() *cobra.Command {
 	cmd.AddCommand(newImportCmd())
 	cmd.AddCommand(newWizardCmd())
 	cmd.AddCommand(newMCPCmd())
+	cmd.AddCommand(newAskCmd())
 	cmd.AddCommand(newPlanCmd())
 	cmd.AddCommand(versionCmd)
 	return cmd

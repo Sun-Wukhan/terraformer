@@ -124,6 +124,44 @@ Credentials stay where they belong: in the environment of the
 `terraformer` process (for example `GOOGLE_APPLICATION_CREDENTIALS`
 or `VAULT_TOKEN`), never in tool arguments.
 
+## Ask an LLM to drive the import (terraformer ask)
+
+`terraformer ask` puts the LLM inside Terraformer instead: describe
+the import in plain language and the model drives the same five tools
+the MCP server exposes (list providers and services, plan, dry-run,
+run).
+
+```bash
+export OPENAI_API_KEY=...   # or ANTHROPIC_API_KEY
+./terraformer ask "import my networks and firewalls from project demo"
+```
+
+Three providers are supported, configured through the environment
+only (a key is never accepted as a flag or read from a config file):
+
+* OpenAI and OpenAI-compatible endpoints: `OPENAI_API_KEY`, with
+  `TERRAFORMER_LLM_BASE_URL` required for the compatible case.
+* Anthropic: `ANTHROPIC_API_KEY`.
+* Ollama (local, no key): `TERRAFORMER_LLM_PROVIDER=ollama`.
+
+`TERRAFORMER_LLM_PROVIDER` selects the provider explicitly and
+`TERRAFORMER_LLM_MODEL` the model; without them, the provider follows
+whichever key is set and a sensible default model is used.
+
+The safety model mirrors the MCP one, with the human in charge:
+
+* Payload preview: before the first API call, the provider, model,
+  endpoint host and the full payload are printed, and on a terminal
+  the command waits for Enter. The API key travels in a header and
+  never appears in the preview.
+* Dry runs are the default path: the model is instructed to plan and
+  dry-run before it ever asks for a real import.
+* Human confirm gate: the model cannot authorize a real import. When
+  it asks for one, the terminal shows the provider, services and
+  target directory and waits for an explicit yes. Nothing, including
+  `--yes`, bypasses this gate; `--yes` only skips the payload preview
+  wait. A closed stdin fails closed.
+
 ## What's new in the revival
 
 * **Modern provider support** — the provider layer now shells out to a real
