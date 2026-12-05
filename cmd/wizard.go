@@ -230,6 +230,12 @@ type wizardRunner struct {
 	in  *bufio.Reader
 	out io.Writer
 	cfg wizardConfig
+	// onlyMissing asks solely about answers that are still missing
+	// (the --quick flow); anything already supplied is kept silently.
+	onlyMissing bool
+	// eof records that the input stream closed, so required-answer
+	// loops can bail out with a helpful error instead of spinning.
+	eof bool
 }
 
 func (w *wizardRunner) printf(format string, a ...interface{}) {
@@ -242,13 +248,18 @@ func (w *wizardRunner) ask(label, def string) string {
 	} else {
 		w.printf("%s: ", label)
 	}
-	line, _ := w.in.ReadString('\n')
+	line, err := w.in.ReadString('\n')
+	if err == io.EOF && strings.TrimSpace(line) == "" {
+		w.eof = true
+	}
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return def
 	}
 	return line
 }
+
+var errWizardNoInput = fmt.Errorf("wizard input closed before all answers were given: supply the missing values as flags instead (see terraformer wizard --help)")
 
 func (w *wizardRunner) askYesNo(label string, def bool) bool {
 	hint := "y/N"
@@ -274,16 +285,21 @@ func splitCSV(s string) []string {
 
 // askResources shows the real service list and accepts names, numbers,
 // a comma list mixing both, "list" to re-print, or * for everything.
-func (w *wizardRunner) askResources() []string {
+// Services already on the config (flags or remembered defaults) are
+// offered as the prompt default: pressing Enter keeps them.
+func (w *wizardRunner) askResources() ([]string, error) {
 	services := servicesFor(w.cfg.Provider)
 	if len(services) == 0 {
 		// Dynamic-list providers (kubernetes): the service list comes from
 		// the live target, so it cannot be shown or validated here.
 		w.printf("\n%s builds its service list from the live target, so I can't show it here.\n", w.cfg.Provider)
 		for {
-			picked := splitCSV(w.ask("Resources (names, comma-separated, or * for all)", ""))
+			picked := splitCSV(w.ask("Resources (names, comma-separated, or * for all)", strings.Join(w.cfg.Resources, ",")))
 			if len(picked) > 0 {
-				return picked
+				return picked, nil
+			}
+			if w.eof {
+				return nil, errWizardNoInput
 			}
 			w.printf("  Pick at least one service, or * for all.\n")
 		}
@@ -293,12 +309,15 @@ func (w *wizardRunner) askResources() []string {
 		for i, s := range services {
 			w.printf("  %3d. %s\n", i+1, s)
 		}
-		raw := w.ask("Resources (names or numbers, comma-separated)", "")
+		raw := w.ask("Resources (names or numbers, comma-separated)", strings.Join(w.cfg.Resources, ","))
+		if w.eof && raw == "" {
+			return nil, errWizardNoInput
+		}
 		if strings.EqualFold(raw, "list") {
 			continue
 		}
 		if raw == "*" {
-			return []string{"*"}
+			return []string{"*"}, nil
 		}
 		var picked []string
 		bad := ""
@@ -329,10 +348,13 @@ func (w *wizardRunner) askResources() []string {
 			continue
 		}
 		if len(picked) == 0 {
+			if w.eof {
+				return nil, errWizardNoInput
+			}
 			w.printf("  Pick at least one service, or * for all.\n")
 			continue
 		}
-		return picked
+		return picked, nil
 	}
 }
 
@@ -341,62 +363,108 @@ func (w *wizardRunner) runInteractive() error {
 	w.printf("I'll ask what to import, check it, and give you the exact command — no guessing flags.\n\n")
 
 	// 1. Provider
-	names := wizardProviderNames()
-	for i, n := range names {
-		w.printf("  %2d. %s\n", i+1, n)
-	}
-	for {
-		raw := w.ask("\nProvider (name or number)", w.cfg.Provider)
-		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= len(names) {
-			w.cfg.Provider = names[n-1]
-			break
+	if !(w.onlyMissing && w.cfg.Provider != "") {
+		names := wizardProviderNames()
+		for i, n := range names {
+			w.printf("  %2d. %s\n", i+1, n)
 		}
-		if _, ok := wizardProviders()[raw]; ok {
-			w.cfg.Provider = raw
-			break
+		for {
+			raw := w.ask("\nProvider (name or number)", w.cfg.Provider)
+			if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= len(names) {
+				w.cfg.Provider = names[n-1]
+				break
+			}
+			if _, ok := wizardProviders()[raw]; ok {
+				w.cfg.Provider = raw
+				break
+			}
+			if w.eof {
+				return errWizardNoInput
+			}
+			w.printf("  %q isn't a provider — pick one from the list.\n", raw)
 		}
-		w.printf("  %q isn't a provider — pick one from the list.\n", raw)
 	}
 
 	// 2. Resources, validated against the provider's real list
-	w.cfg.Resources = w.askResources()
+	if !(w.onlyMissing && len(w.cfg.Resources) > 0) {
+		resources, err := w.askResources()
+		if err != nil {
+			return err
+		}
+		w.cfg.Resources = resources
+	}
 
 	// 3. Provider-specific details
 	switch w.cfg.Provider {
 	case "google":
 		for len(w.cfg.Projects) == 0 {
-			w.cfg.Projects = splitCSV(w.ask("GCP project ID(s), comma-separated", ""))
+			w.cfg.Projects = splitCSV(w.ask("GCP project ID(s), comma-separated", strings.Join(w.cfg.Projects, ",")))
 			if len(w.cfg.Projects) == 0 {
+				if w.eof {
+					return errWizardNoInput
+				}
 				w.printf("  A project is required for google imports.\n")
 			}
 		}
-		w.cfg.Regions = splitCSV(w.ask("Region(s)", "global"))
+		if !(w.onlyMissing && len(w.cfg.Regions) > 0) {
+			def := strings.Join(w.cfg.Regions, ",")
+			if def == "" {
+				def = "global"
+			}
+			w.cfg.Regions = splitCSV(w.ask("Region(s)", def))
+		}
 	case "aws":
-		w.cfg.Regions = splitCSV(w.ask("Region(s), e.g. us-east-1,eu-west-1", ""))
-		w.cfg.Profile = w.ask("AWS profile", "default")
+		if !w.onlyMissing {
+			w.cfg.Regions = splitCSV(w.ask("Region(s), e.g. us-east-1,eu-west-1", strings.Join(w.cfg.Regions, ",")))
+			def := w.cfg.Profile
+			if def == "" {
+				def = "default"
+			}
+			w.cfg.Profile = w.ask("AWS profile", def)
+		}
 	case "azure":
 		for w.cfg.ResourceGroup == "" {
 			w.cfg.ResourceGroup = w.ask("Resource group (* for all in the subscription)", "")
 			if w.cfg.ResourceGroup == "" {
+				if w.eof {
+					return errWizardNoInput
+				}
 				w.printf("  A resource group is required for azure imports.\n")
 			}
 		}
 	case "vault":
-		def := os.Getenv("VAULT_ADDR")
-		if def == "" {
-			def = "http://127.0.0.1:8200"
+		if !(w.onlyMissing && w.cfg.VaultAddress != "") {
+			def := w.cfg.VaultAddress
+			if def == "" {
+				def = os.Getenv("VAULT_ADDR")
+			}
+			if def == "" {
+				def = "http://127.0.0.1:8200"
+			}
+			w.cfg.VaultAddress = w.ask("Vault address", def)
+			w.printf("  Set VAULT_TOKEN in your environment first — I won't put a token on a command line.\n")
 		}
-		w.cfg.VaultAddress = w.ask("Vault address", def)
-		w.printf("  Set VAULT_TOKEN in your environment first — I won't put a token on a command line.\n")
 	}
 
-	// 4. Common options
-	w.cfg.PathOutput = w.ask("Output folder", DefaultPathOutput)
-	w.cfg.Strict = w.askYesNo("Fail loudly if anything fails to import (--strict, recommended)", true)
-	w.cfg.Verbose = w.askYesNo("Verbose logging", false)
+	// 4. Common options (skipped in --quick mode: the defaults stand)
+	if !w.onlyMissing {
+		def := w.cfg.PathOutput
+		if def == "" {
+			def = DefaultPathOutput
+		}
+		w.cfg.PathOutput = w.ask("Output folder", def)
+		w.cfg.Strict = w.askYesNo("Fail loudly if anything fails to import (--strict, recommended)", true)
+		w.cfg.Verbose = w.askYesNo("Verbose logging", false)
+	}
 
 	// 5. Where the state should live afterwards (default: local files)
-	w.askBackend()
+	if w.onlyMissing {
+		if err := w.fillMissingBackend(); err != nil {
+			return err
+		}
+	} else {
+		w.askBackend()
+	}
 	return w.cfg.Validate()
 }
 
@@ -409,8 +477,12 @@ func (w *wizardRunner) askBackend() {
 	for i, k := range kinds {
 		w.printf("  %d. %s\n", i+1, k)
 	}
+	def := w.cfg.Backend.Kind
+	if def == "" {
+		def = "local"
+	}
 	for {
-		raw := w.ask("Backend (name or number)", "local")
+		raw := w.ask("Backend (name or number)", def)
 		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= len(kinds) {
 			raw = kinds[n-1]
 		}
@@ -424,27 +496,154 @@ func (w *wizardRunner) askBackend() {
 			w.cfg.Backend.Kind = raw
 			break
 		}
+		if w.eof {
+			// Input closed with no usable answer: keep the default
+			// rather than spin (the grafana-style scripted flows and
+			// closed-stdin runs rely on this).
+			w.cfg.Backend.Kind = def
+			break
+		}
 		w.printf("  %q isn't a backend — pick one from the list.\n", raw)
 	}
-	switch w.cfg.Backend.Kind {
+	w.askBackendFields()
+}
+
+// askBackendFields asks for the chosen backend's own fields, offering
+// whatever is already on the config (flags or remembered defaults) as
+// the prompt defaults.
+func (w *wizardRunner) askBackendFields() {
+	b := &w.cfg.Backend
+	switch b.Kind {
 	case "hcp":
-		w.cfg.Backend.Organization = w.ask("HCP Terraform organization", "")
-		w.cfg.Backend.WorkspacePrefix = w.ask("Workspace name prefix", "terraformer")
+		b.Organization = w.ask("HCP Terraform organization", b.Organization)
+		def := b.WorkspacePrefix
+		if def == "" {
+			def = "terraformer"
+		}
+		b.WorkspacePrefix = w.ask("Workspace name prefix", def)
 		w.printf("  One workspace per service directory will be created in that organization.\n")
 	case "gcs":
-		w.cfg.Backend.GCSBucket = w.ask("GCS bucket for state", "")
-		w.cfg.Backend.GCSPrefix = w.ask("State prefix inside the bucket", "terraformer")
+		b.GCSBucket = w.ask("GCS bucket for state", b.GCSBucket)
+		def := b.GCSPrefix
+		if def == "" {
+			def = "terraformer"
+		}
+		b.GCSPrefix = w.ask("State prefix inside the bucket", def)
 	case "s3":
-		w.cfg.Backend.S3Bucket = w.ask("S3 bucket for state", "")
-		w.cfg.Backend.S3Region = w.ask("Bucket region, e.g. us-east-1", "")
-		w.cfg.Backend.S3KeyPrefix = w.ask("State key prefix", "terraformer")
-		w.cfg.Backend.S3DynamoDBTable = w.ask("DynamoDB table for state locking (blank for none)", "")
+		b.S3Bucket = w.ask("S3 bucket for state", b.S3Bucket)
+		b.S3Region = w.ask("Bucket region, e.g. us-east-1", b.S3Region)
+		def := b.S3KeyPrefix
+		if def == "" {
+			def = "terraformer"
+		}
+		b.S3KeyPrefix = w.ask("State key prefix", def)
+		b.S3DynamoDBTable = w.ask("DynamoDB table for state locking (blank for none)", b.S3DynamoDBTable)
 	case "http":
-		w.cfg.Backend.HTTPAddress = w.ask("HTTP backend base address", "")
-		w.cfg.Backend.HTTPLockAddress = w.ask("Lock address (blank to skip locking)", "")
-		w.cfg.Backend.HTTPUnlockAddres = w.ask("Unlock address (blank to skip locking)", "")
-		w.cfg.Backend.HTTPUsername = w.ask("Username (blank for none; password comes from TF_HTTP_PASSWORD)", "")
+		b.HTTPAddress = w.ask("HTTP backend base address", b.HTTPAddress)
+		b.HTTPLockAddress = w.ask("Lock address (blank to skip locking)", b.HTTPLockAddress)
+		b.HTTPUnlockAddres = w.ask("Unlock address (blank to skip locking)", b.HTTPUnlockAddres)
+		b.HTTPUsername = w.ask("Username (blank for none; password comes from TF_HTTP_PASSWORD)", b.HTTPUsername)
 	}
+}
+
+// fillMissingBackend is the --quick backend step: an unset backend
+// means local (no prompt), and a chosen backend is only asked for the
+// fields it still needs.
+func (w *wizardRunner) fillMissingBackend() error {
+	if w.cfg.Backend.Kind == "" {
+		w.cfg.Backend.Kind = "local"
+		return nil
+	}
+	if w.cfg.Backend.Validate() == nil {
+		return nil
+	}
+	w.askBackendFields()
+	if w.eof && w.cfg.Backend.Validate() != nil {
+		return errWizardNoInput
+	}
+	return nil
+}
+
+// missingAnswers lists the answers a complete, prompt-free wizard run
+// still needs. An empty result means the config can go straight to
+// validation: the zero-prompt fast path. Fields with sensible defaults
+// (google regions, the aws profile, the vault address) are not listed:
+// the defaults stand in for an answer.
+func missingAnswers(cfg wizardConfig) []string {
+	var missing []string
+	if _, ok := wizardProviders()[cfg.Provider]; !ok {
+		missing = append(missing, "provider")
+	}
+	if len(cfg.Resources) == 0 {
+		missing = append(missing, "resources")
+	}
+	switch cfg.Provider {
+	case "google":
+		if len(cfg.Projects) == 0 {
+			missing = append(missing, "projects")
+		}
+	case "azure":
+		if cfg.ResourceGroup == "" {
+			missing = append(missing, "resource-group")
+		}
+	}
+	switch cfg.Backend.Kind {
+	case "", "local":
+	case "hcp":
+		if cfg.Backend.Organization == "" {
+			missing = append(missing, "backend-org")
+		}
+	case "gcs":
+		if cfg.Backend.GCSBucket == "" {
+			missing = append(missing, "backend-bucket")
+		}
+	case "s3":
+		if cfg.Backend.S3Bucket == "" {
+			missing = append(missing, "backend-bucket")
+		}
+		if cfg.Backend.S3Region == "" {
+			missing = append(missing, "backend-region")
+		}
+	case "http":
+		if cfg.Backend.HTTPAddress == "" {
+			missing = append(missing, "backend-address")
+		}
+	default:
+		missing = append(missing, "backend")
+	}
+	return missing
+}
+
+// needsPrompts reports whether the wizard still has questions to ask
+// before this config can be validated and used.
+func needsPrompts(cfg wizardConfig) bool {
+	return len(missingAnswers(cfg)) > 0
+}
+
+// applyFlagDefaults fills the defaults flag-driven runs have always
+// used: google imports default to the global region, aws to the
+// default profile.
+func applyFlagDefaults(cfg *wizardConfig) {
+	if cfg.Provider == "google" && len(cfg.Regions) == 0 {
+		cfg.Regions = []string{"global"}
+	}
+	if cfg.Provider == "aws" && cfg.Profile == "" {
+		cfg.Profile = "default"
+	}
+}
+
+// applyQuickDefaults is the --quick fill-in: every service the
+// provider offers, the local backend, and the flag defaults. Whatever
+// is still missing afterwards (a google project, an azure resource
+// group) is the only thing the wizard will ask about.
+func applyQuickDefaults(cfg *wizardConfig) {
+	if len(cfg.Resources) == 0 {
+		cfg.Resources = []string{"*"}
+	}
+	if cfg.Backend.Kind == "" {
+		cfg.Backend.Kind = "local"
+	}
+	applyFlagDefaults(cfg)
 }
 
 // checkPrereqs reports (but does not block on) missing local tools and
@@ -490,7 +689,7 @@ func newWizardCmd() *cobra.Command {
 		flagProvider, flagResources, flagProjects, flagRegions  string
 		flagProfile, flagResourceGroup, flagVaultAddress        string
 		flagOutput, flagScript                                  string
-		flagDryRun, flagYes, flagStrict                         bool
+		flagDryRun, flagYes, flagStrict, flagQuick, flagNoSave  bool
 		flagBackend, flagBackendOrg, flagBackendWsPrefix        string
 		flagBackendBucket, flagBackendPrefix, flagBackendRegion string
 		flagBackendKeyPrefix, flagBackendDynamoDB               string
@@ -498,13 +697,22 @@ func newWizardCmd() *cobra.Command {
 		flagBackendUsername                                     string
 	)
 	cmd := &cobra.Command{
-		Use:   "wizard",
+		Use:   "wizard [provider]",
 		Short: "Interactive import wizard — answer questions, get the exact import command",
 		Long: `Guided import: pick a provider, pick from its real list of services,
 answer the few provider-specific questions, and the wizard validates
 everything, shows the exact terraformer command, and can run it or
 save it as a script. Use --dry-run with the flags below to generate a
-command without prompts (handy for scripts and docs).`,
+command without prompts (handy for scripts and docs).
+
+When every required answer is supplied by flags, the prompts are
+skipped entirely. With --quick, one provider is enough: all of its
+services and the local backend are filled in, and only answers with
+no default (a google project, an azure resource group) are asked.
+The wizard remembers your last choices in ~/.terraformer/wizard.json
+and offers them as the prompt defaults next time (--no-save skips
+updating that file).`,
+		Args:         cobra.MaximumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := wizardConfig{
@@ -540,24 +748,47 @@ command without prompts (handy for scripts and docs).`,
 			if flagRegions != "" {
 				cfg.Regions = splitCSV(flagRegions)
 			}
+			// A positional argument also names the provider:
+			// `terraformer wizard --quick google`.
+			if cfg.Provider == "" && len(args) == 1 {
+				cfg.Provider = args[0]
+			}
+			if flagQuick {
+				applyQuickDefaults(&cfg)
+			}
 			w := &wizardRunner{in: bufio.NewReader(os.Stdin), out: cmd.OutOrStdout(), cfg: cfg}
 
-			nonInteractive := flagDryRun || flagProvider != ""
-			if !nonInteractive {
-				if err := w.runInteractive(); err != nil {
-					return err
-				}
-			} else {
-				// Sensible defaults for flag-driven use.
-				if w.cfg.Provider == "google" && len(w.cfg.Regions) == 0 {
-					w.cfg.Regions = []string{"global"}
-				}
-				if w.cfg.Provider == "aws" && w.cfg.Profile == "" {
-					w.cfg.Profile = "default"
-				}
+			prompted := false
+			switch {
+			case !needsPrompts(w.cfg):
+				// Zero-prompt fast path: every required answer came
+				// from flags (or --quick filled it in). Validate and
+				// go straight to the summary.
 				if err := w.cfg.Validate(); err != nil {
 					return err
 				}
+			case flagDryRun:
+				// Flag-driven rehearsal with gaps: fail validation
+				// with the specifics, as before.
+				applyFlagDefaults(&w.cfg)
+				if err := w.cfg.Validate(); err != nil {
+					return err
+				}
+			default:
+				// Interactive: remembered defaults prefill whatever
+				// the flags did not set and become the prompt
+				// defaults. --quick asks only about what is missing.
+				prefillFromDefaults(&w.cfg, loadWizardDefaults(wizardDefaultsPath()), cmd.Flags().Changed)
+				w.onlyMissing = flagQuick
+				if err := w.runInteractive(); err != nil {
+					return err
+				}
+				prompted = true
+			}
+
+			// Remember the winning combination for next time.
+			if !flagNoSave {
+				_ = saveWizardDefaults(wizardDefaultsPath(), w.cfg)
 			}
 
 			w.checkPrereqs()
@@ -577,7 +808,7 @@ command without prompts (handy for scripts and docs).`,
 				return nil
 			}
 			run := flagYes
-			if !run && !nonInteractive {
+			if !run && prompted {
 				run = w.askYesNo("\nRun this import now?", false)
 			}
 			if !run {
@@ -615,6 +846,8 @@ command without prompts (handy for scripts and docs).`,
 	cmd.Flags().StringVar(&flagBackendUsername, "backend-username", "", "http: username (password comes from TF_HTTP_PASSWORD)")
 	cmd.Flags().BoolVar(&flagDryRun, "dry-run", false, "validate and print the command, never run it")
 	cmd.Flags().BoolVar(&flagYes, "yes", false, "run the import without asking")
+	cmd.Flags().BoolVar(&flagQuick, "quick", false, "only name a provider: import all its services into local state, asking solely about answers that have no default")
+	cmd.Flags().BoolVar(&flagNoSave, "no-save", false, "do not update the remembered wizard defaults (~/.terraformer/wizard.json)")
 	cmd.Flags().BoolVar(&flagStrict, "strict", true, "fail loudly if anything fails to import")
 	return cmd
 }
